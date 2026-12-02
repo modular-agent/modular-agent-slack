@@ -497,6 +497,9 @@ fn slack_channel_to_value(ch: &SlackChannelInfo) -> Value {
 #[modular_agent(
     title = "Listener",
     category = CATEGORY,
+    // One Socket Mode connection for the patch: a copy per instance would
+    // receive every event again.
+    always_shared,
     outputs = [PORT_VALUE],
     string_config(name = CONFIG_CHANNEL),
     custom_global_config(name = CONFIG_SLACK_APP_TOKEN, type_ = "password", default = Value::string(""), title = "Slack App Token"),
