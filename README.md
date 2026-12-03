@@ -44,7 +44,7 @@ Lists available Slack channels.
 
 ### Slack/Listener
 
-Listens to Slack messages in real-time via Socket Mode. Outputs messages as they arrive.
+Listens to Slack messages in real-time via Socket Mode. Outputs messages as they arrive. Listener nodes with the same app token and bot token share one Socket Mode connection, which closes when the last of them stops.
 
 **Configuration:**
 - `channel`: Optional channel filter. If empty, listens to all channels.

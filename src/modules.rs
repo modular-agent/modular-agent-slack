@@ -1,7 +1,6 @@
+use std::collections::BTreeMap;
 use std::env;
-#[cfg(feature = "image")]
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use im::Vector;
 use modular_agent_core::photon_rs::PhotonImage;
@@ -497,22 +496,14 @@ fn slack_channel_to_value(ch: &SlackChannelInfo) -> Value {
 #[modular_agent(
     title = "Listener",
     category = CATEGORY,
-    always_shared,
+    shared,
     outputs = [PORT_VALUE],
     string_config(name = CONFIG_CHANNEL),
     custom_global_config(name = CONFIG_SLACK_APP_TOKEN, type_ = "password", default = Value::string(""), title = "Slack App Token"),
 )]
 struct SlackListenerModule {
     data: ModuleData,
-    shutdown_tx: Option<mpsc::Sender<()>>,
-}
-
-struct SlackListenerUserState {
-    ma: ModularAgent,
-    id: String,
-    channel_filter: Option<String>,
-    bot_user_id: SlackUserId,
-    bot_token: String,
+    subscription: Option<Subscription>,
 }
 
 #[async_trait]
@@ -520,7 +511,7 @@ impl AsModule for SlackListenerModule {
     fn new(ma: ModularAgent, id: String, spec: ModuleSpec) -> Result<Self> {
         Ok(Self {
             data: ModuleData::new(ma, id, spec),
-            shutdown_tx: None,
+            subscription: None,
         })
     }
 
@@ -545,58 +536,158 @@ impl AsModule for SlackListenerModule {
 
         let app_token = get_app_token(self.ma())?;
 
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
-        self.shutdown_tx = Some(shutdown_tx);
-
-        let ma = self.ma().clone();
-        let id = self.id().to_string();
-        let bot_token_str = bot_token.token_value.0.clone();
-
-        tokio::spawn(async move {
-            let user_state = SlackListenerUserState {
-                ma,
-                id,
+        self.subscription = Some(subscribe(
+            Hub::new(app_token, &bot_token, bot_user_id),
+            self.id().to_string(),
+            Subscriber {
+                ma: self.ma().clone(),
                 channel_filter,
-                bot_user_id,
-                bot_token: bot_token_str,
-            };
-
-            let listener_environment = Arc::new(
-                SlackClientEventsListenerEnvironment::new(client.clone())
-                    .with_user_state(user_state),
-            );
-
-            let socket_mode_callbacks =
-                SlackSocketModeListenerCallbacks::new().with_push_events(push_events_handler);
-
-            let socket_mode_listener = SlackClientSocketModeListener::new(
-                &SlackClientSocketModeConfig::new(),
-                listener_environment,
-                socket_mode_callbacks,
-            );
-
-            if let Err(e) = socket_mode_listener.listen_for(&app_token).await {
-                error!("Socket mode listener failed to start: {}", e);
-                return;
-            }
-
-            socket_mode_listener.start().await;
-
-            // Wait for shutdown signal instead of using serve() which sets its own Ctrl-C handler
-            shutdown_rx.recv().await;
-
-            socket_mode_listener.shutdown().await;
-        });
+            },
+            |hub, shutdown_rx| {
+                tokio::spawn(run_connection(client, hub, shutdown_rx));
+            },
+        ));
 
         Ok(())
     }
 
     async fn stop(&mut self) -> Result<()> {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(()).await;
-        }
+        self.subscription = None;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Listener connections (keyed by app token + bot token)
+// ---------------------------------------------------------------------------
+
+struct Subscriber {
+    ma: ModularAgent,
+    channel_filter: Option<String>,
+}
+
+/// One Socket Mode connection and the Listener nodes it feeds, keyed by module id.
+struct Hub {
+    key: String,
+    app_token: SlackApiToken,
+    bot_user_id: SlackUserId,
+    #[cfg(feature = "image")]
+    bot_token: String,
+    subscribers: Mutex<BTreeMap<String, Subscriber>>,
+}
+
+impl Hub {
+    fn new(app_token: SlackApiToken, bot_token: &SlackApiToken, bot_user_id: SlackUserId) -> Self {
+        Self {
+            key: format!("{}\0{}", app_token.token_value.0, bot_token.token_value.0),
+            app_token,
+            bot_user_id,
+            #[cfg(feature = "image")]
+            bot_token: bot_token.token_value.0.clone(),
+            subscribers: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+struct HubEntry {
+    hub: Arc<Hub>,
+    // Nothing is sent on it: dropping it with the entry ends the connection task.
+    _shutdown_tx: mpsc::Sender<()>,
+}
+
+static HUB_MAP: OnceLock<Mutex<BTreeMap<String, HubEntry>>> = OnceLock::new();
+
+fn get_hub_map() -> &'static Mutex<BTreeMap<String, HubEntry>> {
+    HUB_MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// A Listener node's place on a hub. Dropping it leaves the hub, which closes
+/// the connection once no node is left.
+struct Subscription {
+    hub: Arc<Hub>,
+    module_id: String,
+}
+
+/// Puts a node on the hub registered under `hub.key`. `hub` itself is used, and
+/// `connect` called, only when no hub is registered under that key yet.
+fn subscribe(
+    hub: Hub,
+    module_id: String,
+    subscriber: Subscriber,
+    connect: impl FnOnce(Arc<Hub>, mpsc::Receiver<()>),
+) -> Subscription {
+    let mut map = get_hub_map().lock().unwrap();
+    let entry = map.entry(hub.key.clone()).or_insert_with(|| {
+        let hub = Arc::new(hub);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        connect(hub.clone(), shutdown_rx);
+        HubEntry {
+            hub,
+            _shutdown_tx: shutdown_tx,
+        }
+    });
+    let hub = entry.hub.clone();
+    hub.subscribers
+        .lock()
+        .unwrap()
+        .insert(module_id.clone(), subscriber);
+    Subscription { hub, module_id }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        // Taken before the subscribers lock, as in `subscribe`, so that a node
+        // cannot join the hub between its last node leaving and its removal.
+        let mut map = get_hub_map().lock().unwrap();
+        let mut subscribers = self.hub.subscribers.lock().unwrap();
+        subscribers.remove(&self.module_id);
+        if subscribers.is_empty() {
+            remove_hub(&mut map, &self.hub);
+        }
+    }
+}
+
+/// Removes `hub` from the map, unless another hub has taken its key since.
+fn remove_hub(map: &mut BTreeMap<String, HubEntry>, hub: &Arc<Hub>) {
+    if map
+        .get(&hub.key)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.hub, hub))
+    {
+        map.remove(&hub.key);
+    }
+}
+
+async fn run_connection(
+    client: Arc<SlackHyperClient>,
+    hub: Arc<Hub>,
+    mut shutdown_rx: mpsc::Receiver<()>,
+) {
+    let listener_environment =
+        Arc::new(SlackClientEventsListenerEnvironment::new(client).with_user_state(hub.clone()));
+
+    let socket_mode_callbacks =
+        SlackSocketModeListenerCallbacks::new().with_push_events(push_events_handler);
+
+    let socket_mode_listener = SlackClientSocketModeListener::new(
+        &SlackClientSocketModeConfig::new(),
+        listener_environment,
+        socket_mode_callbacks,
+    );
+
+    if let Err(e) = socket_mode_listener.listen_for(&hub.app_token).await {
+        error!("Socket mode listener failed to start: {}", e);
+        // The hub leaves the map so that the next Listener to start opens a
+        // connection of its own instead of joining one that never came up.
+        remove_hub(&mut get_hub_map().lock().unwrap(), &hub);
+        return;
+    }
+
+    socket_mode_listener.start().await;
+
+    // Wait for shutdown signal instead of using serve() which sets its own Ctrl-C handler
+    shutdown_rx.recv().await;
+
+    socket_mode_listener.shutdown().await;
 }
 
 async fn push_events_handler(
@@ -605,49 +696,64 @@ async fn push_events_handler(
     states: SlackClientEventsUserState,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let SlackEventCallbackBody::Message(msg_event) = event.event {
-        let storage = states.read().await;
-        let Some(state) = storage.get_user_state::<SlackListenerUserState>() else {
-            error!("SlackListenerUserState not found in storage");
-            return Ok(());
+        let hub = {
+            let storage = states.read().await;
+            let Some(hub) = storage.get_user_state::<Arc<Hub>>() else {
+                error!("Listener hub not found in storage");
+                return Ok(());
+            };
+            hub.clone()
         };
 
-        // Apply channel filter if configured
-        if let Some(ref filter) = state.channel_filter {
-            if let Some(ref channel) = msg_event.origin.channel {
-                let channel_str = channel.to_string();
-                if channel_str != *filter && !filter.ends_with(&channel_str) {
-                    return Ok(());
-                }
-            }
+        // Check if bot's own message
+        if let Some(ref user) = msg_event.sender.user
+            && user == &hub.bot_user_id
+        {
+            return Ok(());
         }
 
-        // Clone necessary data before releasing the lock
-        let bot_user_id = state.bot_user_id.clone();
-        let bot_token = state.bot_token.clone();
-        let ma = state.ma.clone();
-        let id = state.id.clone();
-
-        // Check if bot's own message
-        if let Some(ref user) = msg_event.sender.user {
-            if user == &bot_user_id {
-                return Ok(());
-            }
+        // Apply each node's channel filter
+        let channel = msg_event.origin.channel.as_ref().map(|c| c.to_string());
+        let targets: Vec<(String, ModularAgent)> = hub
+            .subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(
+                |(_, subscriber)| match (&subscriber.channel_filter, &channel) {
+                    (Some(filter), Some(channel)) => {
+                        channel == filter || filter.ends_with(channel.as_str())
+                    }
+                    _ => true,
+                },
+            )
+            .map(|(module_id, subscriber)| (module_id.clone(), subscriber.ma.clone()))
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
         }
 
         // Download image if present
         #[cfg(feature = "image")]
-        let image = download_first_image(&msg_event, &bot_token).await;
+        let image = download_first_image(&msg_event, &hub.bot_token).await;
         #[cfg(not(feature = "image"))]
         let image: Option<PhotonImage> = None;
 
         if let Some(message) = slack_push_message_to_value(&msg_event, image) {
-            // Waits while the connection is full, so a message is never
-            // dropped because its consumer is behind.
-            if let Err(e) = ma
-                .send_module_out(id, ModuleContext::new(), PORT_VALUE.to_string(), message)
-                .await
-            {
-                error!("Failed to output message: {}", e);
+            for (module_id, ma) in targets {
+                // Waits while the connection is full, so a message is never
+                // dropped because its consumer is behind.
+                if let Err(e) = ma
+                    .send_module_out(
+                        module_id,
+                        ModuleContext::new(),
+                        PORT_VALUE.to_string(),
+                        message.clone(),
+                    )
+                    .await
+                {
+                    error!("Failed to output message: {}", e);
+                }
             }
         }
     }
@@ -833,5 +939,101 @@ fn slack_value_to_message(value: &Value) -> Result<Message> {
         _ => Err(Error::InvalidValue(
             "Expected string, message, or object for Slack message".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    use super::*;
+
+    // The hub map is process-wide and tests run in parallel: each test uses an
+    // app token, and so a key, of its own.
+    fn hub(app_token: &str) -> Hub {
+        Hub::new(
+            SlackApiToken::new(SlackApiTokenValue(app_token.to_string())),
+            &SlackApiToken::new(SlackApiTokenValue("bot-token".to_string())),
+            SlackUserId("bot".to_string()),
+        )
+    }
+
+    fn subscriber() -> Subscriber {
+        Subscriber {
+            ma: ModularAgent::new(),
+            channel_filter: None,
+        }
+    }
+
+    #[test]
+    fn nodes_with_the_same_key_share_one_connection() {
+        let mut opened = Vec::new();
+        let a = subscribe(hub("share"), "a".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        let b = subscribe(hub("share"), "b".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+
+        assert_eq!(opened.len(), 1);
+        assert!(Arc::ptr_eq(&a.hub, &b.hub));
+        assert_eq!(a.hub.subscribers.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn nodes_with_different_keys_get_their_own_connection() {
+        let mut opened = Vec::new();
+        let a = subscribe(hub("own-1"), "a".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        let b = subscribe(hub("own-2"), "b".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+
+        assert_eq!(opened.len(), 2);
+        assert!(!Arc::ptr_eq(&a.hub, &b.hub));
+    }
+
+    #[test]
+    fn the_connection_closes_when_the_last_node_leaves() {
+        let mut opened = Vec::new();
+        let a = subscribe(hub("close"), "a".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        let b = subscribe(hub("close"), "b".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+
+        drop(a);
+        assert_eq!(opened[0].try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(b.hub.subscribers.lock().unwrap().len(), 1);
+
+        drop(b);
+        assert_eq!(opened[0].try_recv(), Err(TryRecvError::Disconnected));
+
+        let _c = subscribe(hub("close"), "c".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        assert_eq!(opened.len(), 2);
+    }
+
+    #[test]
+    fn a_connection_that_failed_to_start_is_not_joined() {
+        let mut opened = Vec::new();
+        let a = subscribe(hub("failed"), "a".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        // What `run_connection` does when the listener fails to start.
+        remove_hub(&mut get_hub_map().lock().unwrap(), &a.hub);
+
+        let b = subscribe(hub("failed"), "b".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        assert_eq!(opened.len(), 2);
+        assert!(!Arc::ptr_eq(&a.hub, &b.hub));
+
+        // Leaving the failed hub must not close the one that replaced it.
+        drop(a);
+        assert_eq!(opened[1].try_recv(), Err(TryRecvError::Empty));
     }
 }
