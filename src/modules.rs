@@ -641,8 +641,11 @@ async fn push_events_handler(
         let image: Option<PhotonImage> = None;
 
         if let Some(message) = slack_push_message_to_value(&msg_event, image) {
-            if let Err(e) =
-                ma.try_send_module_out(id, ModuleContext::new(), PORT_VALUE.to_string(), message)
+            // Waits while the connection is full, so a message is never
+            // dropped because its consumer is behind.
+            if let Err(e) = ma
+                .send_module_out(id, ModuleContext::new(), PORT_VALUE.to_string(), message)
+                .await
             {
                 error!("Failed to output message: {}", e);
             }
