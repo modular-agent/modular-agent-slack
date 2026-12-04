@@ -488,7 +488,10 @@ fn slack_channel_to_value(ch: &SlackChannelInfo) -> Value {
 /// - `channel`: Optional channel filter. If empty, listens to all channels.
 ///
 /// # Output
-/// - `value`: Slack Message objects containing `text`, `user`, `channel`, `ts`, `thread_ts` fields
+/// - `value`: Object containing `message` (Message), `user`, `channel`, `ts`, `thread`, `thread_ts`.
+///   `thread` names the thread the message belongs to and is always present: `thread_ts`
+///   for a reply, `ts` for a message outside a thread. Use it as the `key` of an
+///   Enter Instance to run each thread as an instance of its own
 ///
 /// # Required Tokens
 /// - `SLACK_BOT_TOKEN`: Bot User OAuth Token (via global config or environment)
@@ -835,6 +838,7 @@ fn slack_push_message_to_value(
     let ts = msg.origin.ts.to_string();
 
     let thread_ts = msg.origin.thread_ts.as_ref().map(|t| t.to_string());
+    let thread = thread_ts.clone().unwrap_or_else(|| ts.clone());
 
     let user = msg.sender.user.as_ref().map(|u| u.to_string());
 
@@ -850,6 +854,7 @@ fn slack_push_message_to_value(
         }
         obj.insert("channel".into(), Value::string(channel));
         obj.insert("ts".into(), Value::string(ts));
+        obj.insert("thread".into(), Value::string(thread));
         if let Some(thread_ts) = thread_ts {
             obj.insert("thread_ts".into(), Value::string(thread_ts));
         }
@@ -867,6 +872,7 @@ fn slack_push_message_to_value(
         }
         obj.insert("channel".into(), Value::string(channel));
         obj.insert("ts".into(), Value::string(ts));
+        obj.insert("thread".into(), Value::string(thread));
         if let Some(thread_ts) = thread_ts {
             obj.insert("thread_ts".into(), Value::string(thread_ts));
         }
@@ -1035,5 +1041,23 @@ mod tests {
         // Leaving the failed hub must not close the one that replaced it.
         drop(a);
         assert_eq!(opened[1].try_recv(), Err(TryRecvError::Empty));
+    }
+
+    fn thread_of(ts: &str, thread_ts: Option<&str>) -> Option<String> {
+        let mut event = serde_json::json!({"ts": ts, "channel": "C1", "user": "U1", "text": "hi"});
+        if let Some(thread_ts) = thread_ts {
+            event["thread_ts"] = thread_ts.into();
+        }
+        let msg: SlackMessageEvent = serde_json::from_value(event).ok()?;
+        let Some(Value::Object(obj)) = slack_push_message_to_value(&msg, None) else {
+            return None;
+        };
+        obj.get("thread").and_then(|v| v.as_str()).map(String::from)
+    }
+
+    #[test]
+    fn thread_is_the_parent_of_a_reply_and_the_message_itself_otherwise() {
+        assert_eq!(thread_of("2.0", Some("1.0")).as_deref(), Some("1.0"));
+        assert_eq!(thread_of("1.0", None).as_deref(), Some("1.0"));
     }
 }
