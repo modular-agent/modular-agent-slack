@@ -51,7 +51,17 @@ Listens to Slack messages in real-time via Socket Mode. Outputs messages as they
 
 **Output:**
 
-- `message`: Message objects with `text`, `user`, `channel`, `ts`, `thread_ts` fields
+- `value`: Object containing `message` (Message), `user`, `channel`, `ts`, `thread`, `thread_ts`
+
+`thread` names the thread the message belongs to and is always present: `thread_ts` for a reply, `ts` for a message outside a thread.
+
+**One instance per thread:**
+
+To keep a separate history for each thread, put the modules that hold it between an Enter Instance with `key` set to `thread` and an Exit Instance:
+
+```
+Listener → Enter Instance (key: thread) → … → Exit Instance → Post
+```
 
 ## Setup
 
