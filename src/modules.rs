@@ -492,8 +492,8 @@ fn slack_channel_to_value(ch: &SlackChannelInfo) -> Value {
 /// # Output
 /// - `value`: Object containing `message` (Message), `user`, `channel`, `ts`, `thread`, `thread_ts`.
 ///   `thread` names the thread the message belongs to and is always present: `thread_ts`
-///   for a reply, `ts` for a message outside a thread. Use it as the `key` of an
-///   Enter Instance to run each thread as an instance of its own
+///   for a reply, `ts` for a message outside a thread. Use it as the `key` of a
+///   frame to run each thread as an instance of its own
 ///
 /// # Required Tokens
 /// - `SLACK_BOT_TOKEN`: Bot User OAuth Token (via global config or environment)
