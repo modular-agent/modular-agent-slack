@@ -53,14 +53,19 @@ Lists available Slack channels.
 
 Listens to Slack messages in real-time via Socket Mode. Outputs messages as they arrive. Listener nodes with the same app token and bot token share one Socket Mode connection, which closes when the last of them stops.
 
+By default the Listener outputs only the messages addressed to the bot: those that mention it and direct messages. A message in a thread the bot was mentioned in is not addressed to it unless it mentions the bot again. Turn on `all` to output every message.
+
 **Configuration:**
 - `channel`: Optional channel filter. If empty, listens to all channels.
+- `all`: Output every message, not only those addressed to the bot (default: false)
 
 **Output:**
 
-- `value`: Object containing `message` (Message), `user`, `channel`, `ts`, `thread`, `thread_ts`
+- `value`: Object containing `message` (Message), `user`, `channel`, `ts`, `thread`, `thread_ts`, `mentioned`, `direct`
 
 `thread` names the thread the message belongs to and is always present: `thread_ts` for a reply, `ts` for a message outside a thread.
+
+`mentioned` is true when the message mentions the bot by name; `@channel` and `@here` do not count. `direct` is true for a direct message with the bot.
 
 **One instance per thread:**
 
@@ -97,6 +102,13 @@ Bot Token Scopes:
 - `chat:write.public` - Send messages to channels without joining
 - `groups:read` - View basic information about private channels (optional)
 - `groups:history` - View messages in private channels (optional)
+- `im:history` - View direct messages with the bot (for Slack/Listener to receive direct messages)
+
+Bot Events (Event Subscriptions, for Slack/Listener):
+
+- `message.channels` - Messages in public channels
+- `message.groups` - Messages in private channels (optional)
+- `message.im` - Direct messages with the bot
 
 ## License
 
