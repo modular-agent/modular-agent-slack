@@ -10,6 +10,7 @@ Posts messages to Slack channels. Messages that are empty after formatting, and 
 
 **Configuration:**
 - `channel`: Channel name (e.g., `#general`) or channel ID to post to when the input names none
+- `convert_markdown`: Convert Markdown in the message to Slack mrkdwn (default: true)
 - `show_tool_calls`: Render tool calls in messages as "Tool Call: \<name\>" lines (default: false)
 
 **Input:**
@@ -33,7 +34,7 @@ Fetches message history from a Slack channel.
 - `unit`: Any value triggers fetching the history
 
 **Output:**
-- `messages`: Array of message objects with `text`, `user`, `ts`, `thread_ts` fields
+- `values`: Array of message objects with `text`, `user`, `ts`, `thread_ts` fields
 
 ### Slack/Channels
 
@@ -68,6 +69,16 @@ To keep a separate history for each thread, put the modules that hold it in a fr
 ```
 Listener → [ Frame (key: thread): … ] → Post
 ```
+
+### Slack/ToMessage
+
+Converts Slack message objects into Messages for LLM modules.
+
+**Input:**
+- `value`: A Listener or History message object, or an array of them. A Listener object gives its `message`; a History object gives a user Message with its `text`.
+
+**Output:**
+- `message`: Message, or an array of Messages for an array input
 
 ## Setup
 
