@@ -9,11 +9,17 @@
 Slack チャネルにメッセージを投稿します。整形後に空になるメッセージとストリーミング途中の部分メッセージは投稿せずスキップします。
 
 **設定:**
-- `channel`: チャネル名（例: `#general`）またはチャネルID
+- `channel`: 入力が送信先を指定しないときのチャネル名（例: `#general`）またはチャネルID
 - `show_tool_calls`: メッセージ内のツール呼び出しを「Tool Call: \<name\>」行として表示（デフォルト: false）
 
 **入力:**
-- `message`: 文字列メッセージ、または `text`, `blocks`, `thread_ts` フィールドを持つオブジェクト
+- `message`: 文字列、Message、配列、画像、または次のフィールドを持つオブジェクト
+  - `message`: 投稿する内容。文字列、Message（画像付きを含む）、または画像
+  - `channel`: チャネルID。無ければ設定の `channel`
+  - `thread`: スレッドの親メッセージの `ts`。指定するとスレッドに返信します
+  - `blocks`: 本文と一緒に投稿する Block Kit のブロック
+
+オブジェクトのキーは Listener の出力と同じなので、Listener の値の `message` を応答に差し替えて渡すと、元のチャネルとスレッドに返ります。組み立てるには、応答と Listener の値の `thread`・`channel` を ZipToObject（`n`: 3、キーは `message`・`thread`・`channel`）でまとめます。
 
 ### Slack/History
 

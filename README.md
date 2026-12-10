@@ -9,11 +9,17 @@ Slack Modules for [Modular Agent](https://github.com/modular-agent/modular-agent
 Posts messages to Slack channels. Messages that are empty after formatting, and partial streaming responses, are skipped without posting.
 
 **Configuration:**
-- `channel`: Channel name (e.g., `#general`) or channel ID
+- `channel`: Channel name (e.g., `#general`) or channel ID to post to when the input names none
 - `show_tool_calls`: Render tool calls in messages as "Tool Call: \<name\>" lines (default: false)
 
 **Input:**
-- `message`: String message, or object with `text`, `blocks`, `thread_ts` fields
+- `message`: String, Message, array, image, or an object with these fields:
+  - `message`: what to post — String, Message (with an image or not), or image
+  - `channel`: the channel ID; the `channel` config when absent
+  - `thread`: the `ts` of the thread's parent message, to reply in the thread
+  - `blocks`: Block Kit blocks to post with the text
+
+The object's keys are the ones the Listener emits, so a Listener value with `message` replaced by the reply goes back to the channel and thread it came from. To build one, zip the reply with the Listener value's `thread` and `channel` in a ZipToObject (`n`: 3, keys `message`, `thread`, `channel`).
 
 ### Slack/History
 
