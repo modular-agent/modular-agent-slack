@@ -24,6 +24,7 @@ static PORT_VALUE: &str = "value";
 static PORT_VALUES: &str = "values";
 static PORT_CHANNELS: &str = "channels";
 
+static CONFIG_ALL: &str = "all";
 static CONFIG_CHANNEL: &str = "channel";
 static CONFIG_LIMIT: &str = "limit";
 static CONFIG_CONVERT_MARKDOWN: &str = "convert_markdown";
@@ -528,12 +529,19 @@ fn slack_channel_to_value(ch: &SlackChannelInfo) -> Value {
 /// Module for listening to Slack messages in real-time via Socket Mode.
 ///
 /// This module starts listening when activated and outputs messages as they arrive.
+/// By default it outputs only the messages addressed to the bot: those that mention
+/// it and direct messages. A message in a thread the bot was mentioned in is not
+/// addressed to it unless it mentions the bot again.
 ///
 /// # Configuration
 /// - `channel`: Optional channel filter. If empty, listens to all channels.
+/// - `all`: Output every message, not only those addressed to the bot
 ///
 /// # Output
-/// - `value`: Object containing `message` (Message), `user`, `channel`, `ts`, `thread`, `thread_ts`.
+/// - `value`: Object containing `message` (Message), `user`, `channel`, `ts`, `thread`, `thread_ts`,
+///   `mentioned`, `direct`.
+///   `mentioned` is true when the message mentions the bot by name; `@channel` and
+///   `@here` do not count. `direct` is true for a direct message with the bot.
 ///   `thread` names the thread the message belongs to and is always present: `thread_ts`
 ///   for a reply, `ts` for a message outside a thread. Use it as the `key` of a
 ///   frame to run each thread as an instance of its own. Post reads `message`,
@@ -549,6 +557,7 @@ fn slack_channel_to_value(ch: &SlackChannelInfo) -> Value {
     shared,
     outputs = [PORT_VALUE],
     string_config(name = CONFIG_CHANNEL),
+    boolean_config(name = CONFIG_ALL, title = "All Messages"),
     custom_global_config(name = CONFIG_SLACK_APP_TOKEN, type_ = "password", default = Value::string(""), title = "Slack App Token"),
 )]
 struct SlackListenerModule {
@@ -577,6 +586,7 @@ impl AsModule for SlackListenerModule {
         } else {
             Some(channel_filter)
         };
+        let all = config.get_bool_or_default(CONFIG_ALL);
 
         let app_token = get_app_token(self.ma())?;
 
@@ -591,6 +601,7 @@ impl AsModule for SlackListenerModule {
             Subscriber {
                 ma: self.ma().clone(),
                 channel_filter,
+                all,
             },
             || async {
                 let bot_user_id = client
@@ -629,6 +640,50 @@ impl AsModule for SlackListenerModule {
 struct Subscriber {
     ma: ModularAgent,
     channel_filter: Option<String>,
+    all: bool,
+}
+
+impl Subscriber {
+    fn wants(&self, channel: Option<&String>, addressed: Addressed) -> bool {
+        let in_channel = match (&self.channel_filter, channel) {
+            (Some(filter), Some(channel)) => {
+                channel == filter || filter.ends_with(channel.as_str())
+            }
+            _ => true,
+        };
+        in_channel && (self.all || addressed.any())
+    }
+}
+
+/// Whether a message is addressed to the bot.
+#[derive(Clone, Copy, Default)]
+struct Addressed {
+    mentioned: bool,
+    direct: bool,
+}
+
+impl Addressed {
+    fn of(msg: &SlackMessageEvent, bot_user_id: &SlackUserId) -> Self {
+        let text = msg.content.as_ref().and_then(|c| c.text.as_deref());
+        Self {
+            mentioned: text.is_some_and(|text| mentions_user(text, &bot_user_id.0)),
+            direct: msg
+                .origin
+                .channel_type
+                .as_ref()
+                .is_some_and(|t| t.0 == "im"),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.mentioned || self.direct
+    }
+}
+
+/// Slack writes a mention as `<@U123>` or `<@U123|name>`; `@channel` and `@here`
+/// are `<!channel>` and `<!here>`, so they never match.
+fn mentions_user(text: &str, user_id: &str) -> bool {
+    text.contains(&format!("<@{user_id}>")) || text.contains(&format!("<@{user_id}|"))
 }
 
 /// One Socket Mode connection and the Listener nodes it feeds, keyed by module id.
@@ -768,21 +823,14 @@ async fn push_events_handler(
             return Ok(());
         }
 
-        // Apply each node's channel filter
         let channel = msg_event.origin.channel.as_ref().map(|c| c.to_string());
+        let addressed = Addressed::of(&msg_event, &hub.bot_user_id);
         let targets: Vec<(String, ModularAgent)> = hub
             .subscribers
             .lock()
             .unwrap()
             .iter()
-            .filter(
-                |(_, subscriber)| match (&subscriber.channel_filter, &channel) {
-                    (Some(filter), Some(channel)) => {
-                        channel == filter || filter.ends_with(channel.as_str())
-                    }
-                    _ => true,
-                },
-            )
+            .filter(|(_, subscriber)| subscriber.wants(channel.as_ref(), addressed))
             .map(|(module_id, subscriber)| (module_id.clone(), subscriber.ma.clone()))
             .collect();
         if targets.is_empty() {
@@ -795,7 +843,7 @@ async fn push_events_handler(
         #[cfg(not(feature = "image"))]
         let image: Option<PhotonImage> = None;
 
-        if let Some(message) = slack_push_message_to_value(&msg_event, image) {
+        if let Some(message) = slack_push_message_to_value(&msg_event, addressed, image) {
             for (module_id, ma) in targets {
                 // Waits while the connection is full, so a message is never
                 // dropped because its consumer is behind.
@@ -873,6 +921,7 @@ async fn download_slack_file(url: &str, bot_token: &str) -> Result<Vec<u8>> {
 
 fn slack_push_message_to_value(
     msg: &SlackMessageEvent,
+    addressed: Addressed,
     #[allow(unused_variables)] image: Option<PhotonImage>,
 ) -> Option<Value> {
     let text = msg
@@ -911,6 +960,8 @@ fn slack_push_message_to_value(
         if let Some(thread_ts) = thread_ts {
             obj.insert("thread_ts".into(), Value::string(thread_ts));
         }
+        obj.insert("mentioned".into(), Value::boolean(addressed.mentioned));
+        obj.insert("direct".into(), Value::boolean(addressed.direct));
         Some(Value::object(obj))
     }
 
@@ -929,6 +980,8 @@ fn slack_push_message_to_value(
         if let Some(thread_ts) = thread_ts {
             obj.insert("thread_ts".into(), Value::string(thread_ts));
         }
+        obj.insert("mentioned".into(), Value::boolean(addressed.mentioned));
+        obj.insert("direct".into(), Value::boolean(addressed.direct));
         Some(Value::object(obj))
     }
 }
@@ -1021,6 +1074,7 @@ mod tests {
         let subscriber = Subscriber {
             ma: ma.clone(),
             channel_filter: None,
+            all: false,
         };
         let key = (app_token.to_string(), "bot-token".to_string());
         subscribe(ma, key, module_id.to_string(), subscriber, || async {
@@ -1108,7 +1162,9 @@ mod tests {
             event["thread_ts"] = thread_ts.into();
         }
         let msg: SlackMessageEvent = serde_json::from_value(event).ok()?;
-        let Some(Value::Object(obj)) = slack_push_message_to_value(&msg, None) else {
+        let Some(Value::Object(obj)) =
+            slack_push_message_to_value(&msg, Addressed::default(), None)
+        else {
             return None;
         };
         obj.get("thread").and_then(|v| v.as_str()).map(String::from)
@@ -1126,7 +1182,9 @@ mod tests {
             "ts": "2.0", "thread_ts": "1.0", "channel": "C1", "user": "U1", "text": "hi"
         });
         let msg: SlackMessageEvent = serde_json::from_value(event).expect("a message event");
-        let Some(Value::Object(mut obj)) = slack_push_message_to_value(&msg, None) else {
+        let Some(Value::Object(mut obj)) =
+            slack_push_message_to_value(&msg, Addressed::default(), None)
+        else {
             panic!("the Listener emits an object");
         };
         let mut reply = Message::assistant(String::new());
@@ -1184,5 +1242,58 @@ mod tests {
                 .blocks
                 .is_some_and(|blocks| blocks.len() == 1)
         );
+    }
+
+    #[test]
+    fn a_mention_names_the_user_with_or_without_a_label() {
+        assert!(mentions_user("<@U1> hi", "U1"));
+        assert!(mentions_user("hi <@U1|bot>", "U1"));
+        assert!(!mentions_user("<@U2> hi", "U1"));
+        assert!(!mentions_user("<@U12> hi", "U1"));
+        assert!(!mentions_user("<!channel> hi", "U1"));
+        assert!(!mentions_user("<!here> hi", "U1"));
+    }
+
+    fn addressed(event: serde_json::Value) -> Addressed {
+        let msg: SlackMessageEvent = serde_json::from_value(event).expect("a message event");
+        Addressed::of(&msg, &SlackUserId("B1".to_string()))
+    }
+
+    #[test]
+    fn a_message_is_addressed_by_a_mention_or_by_being_direct() {
+        let mention = addressed(serde_json::json!({
+            "ts": "1.0", "channel": "C1", "channel_type": "channel", "user": "U1", "text": "<@B1> hi"
+        }));
+        assert!(mention.mentioned && !mention.direct);
+
+        let dm = addressed(serde_json::json!({
+            "ts": "1.0", "channel": "D1", "channel_type": "im", "user": "U1", "text": "hi"
+        }));
+        assert!(!dm.mentioned && dm.direct);
+
+        let other = addressed(serde_json::json!({
+            "ts": "1.0", "channel": "C1", "channel_type": "mpim", "user": "U1", "text": "<!here> hi"
+        }));
+        assert!(!other.any());
+    }
+
+    #[test]
+    fn a_node_takes_only_addressed_messages_unless_it_takes_all() {
+        let ma = ModularAgent::new();
+        let subscriber = |all| Subscriber {
+            ma: ma.clone(),
+            channel_filter: None,
+            all,
+        };
+        let channel = Some("C1".to_string());
+        let not_addressed = Addressed::default();
+        let mentioned = Addressed {
+            mentioned: true,
+            direct: false,
+        };
+
+        assert!(!subscriber(false).wants(channel.as_ref(), not_addressed));
+        assert!(subscriber(false).wants(channel.as_ref(), mentioned));
+        assert!(subscriber(true).wants(channel.as_ref(), not_addressed));
     }
 }
