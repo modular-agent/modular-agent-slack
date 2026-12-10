@@ -78,15 +78,23 @@ fn get_app_token(ma: &ModularAgent) -> Result<SlackApiToken> {
 
 /// Module for posting messages to Slack channels.
 ///
+/// An object names where the message goes, with the same keys the Listener emits:
+/// replace `message` in a Listener value with the reply and the reply goes to the
+/// message's channel and thread.
 /// Messages that are empty after formatting, and partial streaming responses,
 /// are skipped without posting.
 ///
 /// # Configuration
-/// - `channel`: The Slack channel name (e.g., "#general") or channel ID
+/// - `channel`: The Slack channel name (e.g., "#general") or channel ID to post to
+///   when the input names none
 /// - `show_tool_calls`: Render tool calls in messages as "Tool Call: <name>" lines
 ///
 /// # Input
-/// - `message`: String message or object with `text`, `blocks`, `thread_ts` fields
+/// - `message`: String, Message, array, image, or an object with
+///   - `message`: what to post (String, Message, or image)
+///   - `channel`: channel ID; the `channel` config when absent
+///   - `thread`: `ts` of the thread's parent message, to reply in the thread
+///   - `blocks`: Block Kit blocks to post with the text
 #[modular_agent(
     title = "Post",
     category = CATEGORY,
@@ -110,7 +118,11 @@ impl AsModule for SlackPostModule {
 
     async fn process(&mut self, _ctx: ModuleContext, _port: String, value: Value) -> Result<()> {
         let config = self.configs()?;
-        let channel = config.get_string(CONFIG_CHANNEL)?;
+        let outgoing = Outgoing::from_value(&value);
+        let channel = match outgoing.channel {
+            Some(channel) => channel,
+            None => config.get_string(CONFIG_CHANNEL)?,
+        };
         if channel.is_empty() {
             return Err(Error::InvalidValue("Channel not configured".to_string()));
         }
@@ -118,7 +130,7 @@ impl AsModule for SlackPostModule {
         let show_tool_calls = config.get_bool_or_default(CONFIG_SHOW_TOOL_CALLS);
 
         // Skip partial streaming responses
-        if let Some(msg) = value.as_message()
+        if let Some(msg) = outgoing.body.and_then(|body| body.as_message())
             && msg.streaming
         {
             return Ok(());
@@ -127,17 +139,18 @@ impl AsModule for SlackPostModule {
         let token = get_token(self.ma())?;
         let client = get_client();
         let session = client.open_session(&token);
-        let channel_id: SlackChannelId = channel.clone().into();
+        let channel_id: SlackChannelId = channel.into();
 
         // Handle image upload
         #[cfg(feature = "image")]
-        if let Some(image) = value.as_image() {
-            return upload_image_to_slack(&session, image, &channel_id, None, None).await;
+        if let Some(image) = outgoing.body.and_then(|body| body.as_image()) {
+            return upload_image_to_slack(&session, image, &channel_id, None, outgoing.thread)
+                .await;
         }
 
         // Handle Message with image
         #[cfg(feature = "image")]
-        if let Some(msg) = value.as_message()
+        if let Some(msg) = outgoing.body.and_then(|body| body.as_message())
             && let Some(ref image) = msg.image
         {
             let text = format_message(msg, show_tool_calls);
@@ -148,38 +161,33 @@ impl AsModule for SlackPostModule {
             } else {
                 Some(text)
             };
-            return upload_image_to_slack(&session, image, &channel_id, initial_comment, None)
-                .await;
+            return upload_image_to_slack(
+                &session,
+                image,
+                &channel_id,
+                initial_comment,
+                outgoing.thread,
+            )
+            .await;
         }
 
-        let (text, blocks, thread_ts) = extract_message_content(&value, show_tool_calls)?;
+        let text = outgoing
+            .body
+            .map(|body| body_text(body, show_tool_calls))
+            .unwrap_or_default();
         let text = if convert {
             mrkdwn::md_to_mrkdwn(&text)
         } else {
             text
         };
+        let blocks = outgoing
+            .blocks
+            .and_then(|blocks| serde_json::from_value::<Vec<SlackBlock>>(blocks.to_json()).ok());
         if text.is_empty() && blocks.is_none() {
             return Ok(());
         }
 
-        let content = SlackMessageContent::new().with_text(text);
-
-        let mut request = SlackApiChatPostMessageRequest::new(channel_id, content);
-
-        if let Some(ts) = thread_ts {
-            request = request.with_thread_ts(ts.into());
-        }
-
-        if let Some(blocks_value) = blocks
-            && let Ok(blocks_json) = serde_json::to_string(&blocks_value.to_json())
-            && let Ok(slack_blocks) = serde_json::from_str::<Vec<SlackBlock>>(&blocks_json)
-        {
-            let content_with_blocks = SlackMessageContent::new()
-                .with_text(request.content.text.unwrap_or_default())
-                .with_blocks(slack_blocks);
-            request = SlackApiChatPostMessageRequest::new(request.channel, content_with_blocks);
-        }
-
+        let request = post_request(channel_id, text, blocks, outgoing.thread);
         session
             .chat_post_message(&request)
             .await
@@ -262,26 +270,61 @@ fn format_message(msg: &Message, show_tool_calls: bool) -> String {
     parts.join("\n\n")
 }
 
-fn extract_message_content(
-    value: &Value,
-    show_tool_calls: bool,
-) -> Result<(String, Option<Value>, Option<String>)> {
-    match value {
-        Value::String(s) => Ok((s.to_string(), None, None)),
-        Value::Message(msg) => Ok((format_message(msg, show_tool_calls), None, None)),
-        Value::Object(obj) => {
-            let text = obj
-                .get("text")
+fn post_request(
+    channel_id: SlackChannelId,
+    text: String,
+    blocks: Option<Vec<SlackBlock>>,
+    thread: Option<String>,
+) -> SlackApiChatPostMessageRequest {
+    let mut content = SlackMessageContent::new().with_text(text);
+    if let Some(blocks) = blocks {
+        content = content.with_blocks(blocks);
+    }
+    let mut request = SlackApiChatPostMessageRequest::new(channel_id, content);
+    if let Some(ts) = thread {
+        request = request.with_thread_ts(ts.into());
+    }
+    request
+}
+
+/// What an input value asks Post to post, and where.
+struct Outgoing<'a> {
+    /// `None` for an object without `message`.
+    body: Option<&'a Value>,
+    blocks: Option<&'a Value>,
+    channel: Option<String>,
+    thread: Option<String>,
+}
+
+impl<'a> Outgoing<'a> {
+    fn from_value(value: &'a Value) -> Self {
+        let Value::Object(obj) = value else {
+            return Self {
+                body: Some(value),
+                blocks: None,
+                channel: None,
+                thread: None,
+            };
+        };
+        let id = |key: &str| {
+            obj.get(key)
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let blocks = obj.get("blocks").cloned();
-            let thread_ts = obj
-                .get("thread_ts")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            Ok((text, blocks, thread_ts))
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        Self {
+            body: obj.get("message"),
+            blocks: obj.get("blocks"),
+            channel: id("channel"),
+            thread: id("thread"),
         }
+    }
+}
+
+fn body_text(value: &Value, show_tool_calls: bool) -> String {
+    match value {
+        Value::String(s) => s.to_string(),
+        Value::Message(msg) => format_message(msg, show_tool_calls),
         Value::Array(arr) => {
             let texts: Vec<String> = arr
                 .iter()
@@ -294,11 +337,11 @@ fn extract_message_content(
                 })
                 .filter(|s| !s.is_empty())
                 .collect();
-            Ok((texts.join("\n"), None, None))
+            texts.join("\n")
         }
         _ => {
             let json = serde_json::to_string_pretty(&value.to_json()).unwrap_or_default();
-            Ok((format!("```\n{}\n```", json), None, None))
+            format!("```\n{}\n```", json)
         }
     }
 }
@@ -493,7 +536,9 @@ fn slack_channel_to_value(ch: &SlackChannelInfo) -> Value {
 /// - `value`: Object containing `message` (Message), `user`, `channel`, `ts`, `thread`, `thread_ts`.
 ///   `thread` names the thread the message belongs to and is always present: `thread_ts`
 ///   for a reply, `ts` for a message outside a thread. Use it as the `key` of a
-///   frame to run each thread as an instance of its own
+///   frame to run each thread as an instance of its own. Post reads `message`,
+///   `channel` and `thread` from an object, so the value with `message` replaced by
+///   the reply goes back to the same channel and thread
 ///
 /// # Required Tokens
 /// - `SLACK_BOT_TOKEN`: Bot User OAuth Token (via global config or environment)
@@ -958,6 +1003,7 @@ fn slack_value_to_message(value: &Value) -> Result<Message> {
 
 #[cfg(test)]
 mod tests {
+    use modular_agent_core::{ContentBlock, MessageContent};
     use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
@@ -1072,5 +1118,71 @@ mod tests {
     fn thread_is_the_parent_of_a_reply_and_the_message_itself_otherwise() {
         assert_eq!(thread_of("2.0", Some("1.0")).as_deref(), Some("1.0"));
         assert_eq!(thread_of("1.0", None).as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn a_listener_value_with_the_reply_in_message_goes_back_to_its_thread() {
+        let event = serde_json::json!({
+            "ts": "2.0", "thread_ts": "1.0", "channel": "C1", "user": "U1", "text": "hi"
+        });
+        let msg: SlackMessageEvent = serde_json::from_value(event).expect("a message event");
+        let Some(Value::Object(mut obj)) = slack_push_message_to_value(&msg, None) else {
+            panic!("the Listener emits an object");
+        };
+        let mut reply = Message::assistant(String::new());
+        reply.content = MessageContent::Blocks(vec![
+            ContentBlock::Thinking {
+                thinking: "pondering".to_string(),
+                signature: None,
+                redacted: false,
+            },
+            ContentBlock::Text {
+                text: "answer".to_string(),
+            },
+        ]);
+        obj.insert("message".into(), Value::message(reply));
+        let value = Value::Object(obj);
+
+        let outgoing = Outgoing::from_value(&value);
+        assert_eq!(outgoing.channel.as_deref(), Some("C1"));
+        assert_eq!(outgoing.thread.as_deref(), Some("1.0"));
+        let body = outgoing.body.expect("the object has a message");
+        assert_eq!(body_text(body, false), "answer");
+    }
+
+    #[test]
+    fn a_value_other_than_an_object_is_the_body_and_names_no_place() {
+        let value = Value::string("hello");
+        let outgoing = Outgoing::from_value(&value);
+        assert_eq!(
+            outgoing.body.map(|body| body_text(body, false)).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(outgoing.channel, None);
+        assert_eq!(outgoing.thread, None);
+    }
+
+    #[test]
+    fn blocks_keep_the_thread() {
+        let blocks: Vec<SlackBlock> = serde_json::from_value(serde_json::json!([
+            {"type": "section", "text": {"type": "mrkdwn", "text": "hi"}}
+        ]))
+        .expect("a section block");
+        let request = post_request(
+            "C1".into(),
+            "hi".to_string(),
+            Some(blocks),
+            Some("1.0".to_string()),
+        );
+        assert_eq!(
+            request.thread_ts.map(|ts| ts.to_string()).as_deref(),
+            Some("1.0")
+        );
+        assert!(
+            request
+                .content
+                .blocks
+                .is_some_and(|blocks| blocks.len() == 1)
+        );
     }
 }
